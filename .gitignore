@@ -1,0 +1,5 @@
+heat1d_serial
+heat1d_cuda
+*.exe
+*.o
+.vscode/

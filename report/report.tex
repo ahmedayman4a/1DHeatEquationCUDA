@@ -1,0 +1,153 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Parallel 1D Heat Equation Solver using CUDA}
+
+\author{\IEEEauthorblockN{Ahmed Ayman Ahmed \\ ID : 21010048}
+\IEEEauthorblockA{Parallel Computing Course\\
+Fall 2025}}
+
+\maketitle
+
+\begin{abstract}
+This report is for the parallel implementation of the 1D heat equation solver using CUDA. I compare a serial CPU version against a GPU version that uses shared memory optimization. The GPU version achieves up to 24x speedup for large problem sizes, but for small grids the overhead makes it slower than serial.
+\end{abstract}
+
+\begin{IEEEkeywords}
+CUDA, heat equation, parallel computing, FTCS, GPU
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+The heat equation models how temperature changes over time in a material. It shows up in many engineering problems like thermal analysis and diffusion processes. The 1D version is:
+\begin{equation}
+\frac{\partial u}{\partial t} = \alpha \frac{\partial^2 u}{\partial x^2}
+\end{equation}
+where $u(x,t)$ is temperature and $\alpha$ is thermal diffusivity.
+
+This problem is a good candidate for GPU parallelization because each grid point can be updated independently at each timestep. I implemented both serial and CUDA versions and compared their performance in this report.
+
+\section{Algorithm Design}
+
+\subsection{Discretization}
+
+I used the Forward-Time Central-Space (FTCS) scheme. The update formula is:
+\begin{equation}
+u_i^{n+1} = u_i^n + r(u_{i+1}^n - 2u_i^n + u_{i-1}^n)
+\end{equation}
+where $r = \alpha \Delta t / \Delta x^2$. For stability, $r$ must be $\leq 0.5$. I used $r=0.4$ to be safe.
+
+\subsection{Parallelization (Foster's Method)}
+
+\textbf{Partitioning:} Each grid point is a task. At each timestep, we compute N independent updates.
+
+\textbf{Communication:} Each point needs its left and right neighbors. In CUDA, threads in the same block share data through shared memory.
+
+\textbf{Agglomeration:} I grouped each 256 consecutive points into one block, where each block loads its data plus 2 boundary elements (left and right) into shared memory.
+
+\textbf{Mapping:} Each CUDA thread handles one grid point. The number of blocks is $\lceil N/256 \rceil$.
+
+\subsection{Pseudocode}
+
+Serial version:
+\begin{algorithmic}
+\FOR{$t = 0$ to $T-1$}
+    \FOR{$i = 1$ to $N-2$}
+        \STATE $u\_new[i] = u[i] + r*(u[i+1] - 2*u[i] + u[i-1])$
+    \ENDFOR
+    \STATE swap($u$, $u\_new$)
+\ENDFOR
+\end{algorithmic}
+
+CUDA kernel (simplified):
+\begin{algorithmic}
+\STATE $gid \gets$ blockIdx.x $*$ blockDim.x $+$ threadIdx.x
+\STATE load $u[gid]$ into shared memory tile
+\STATE load left/right halos if at block boundary
+\STATE \_\_syncthreads()
+\IF{$gid > 0$ and $gid < N-1$}
+    \STATE compute FTCS using shared memory
+\ENDIF
+\end{algorithmic}
+
+\section{Validation}
+
+To verify correctness, I ran both implementations with the same parameters (N=256, T=50000) and compared the output temperature arrays. The maximum absolute difference between serial and CUDA results was on the order of $10^{-14}$, which is just expected floating-point error. Fig.~\ref{fig:temp} shows that the temperature matches between both versions.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=0.9\columnwidth]{../data/temperature_profile.png}}
+\caption{Final temperature distribution. Both implementations produce the same Gaussian-like diffusion pattern.}
+\label{fig:temp}
+\end{figure}
+
+\section{Performance Evaluation}
+
+I ran experiments on a Tesla T4 GPU (Colab) with problem sizes from 1K to 268M grid points, each running 1000 timesteps.
+
+\begin{table}[htbp]
+\caption{Execution Times and Speedup}
+\begin{center}
+\begin{tabular}{|r|r|r|r|}
+\hline
+\textbf{N} & \textbf{Serial (ms)} & \textbf{CUDA (ms)} & \textbf{Speedup} \\
+\hline
+1,024 & 0.70 & 5.13 & 0.14x \\
+65,536 & 43.9 & 12.1 & 3.6x \\
+1,048,576 & 903.6 & 116.7 & 7.7x \\
+16,777,216 & 26,421 & 1,184 & 22.3x \\
+268,435,456 & 423,311 & 17,698 & \textbf{23.9x} \\
+\hline
+\end{tabular}
+\label{tab:results}
+\end{center}
+\end{table}
+
+Fig.~\ref{fig:time} shows the execution time comparison. The serial version scales linearly with N (as expected, since work is O(N) per timestep). The CUDA version has more overhead at small sizes but scales much better.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=0.95\columnwidth]{../data/execution_time.png}}
+\caption{Execution time vs problem size (log-log scale).}
+\label{fig:time}
+\end{figure}
+
+Fig.~\ref{fig:speedup} shows the speedup curve. The GPU is actually slower for N$<$4096 because kernel launch overhead dominates. But past N=16K, we start seeing real gains, reaching about 24x at the largest size tested.
+
+\begin{figure}[htbp]
+\centerline{\includegraphics[width=0.95\columnwidth]{../data/speedup.png}}
+\caption{Speedup vs problem size. GPU becomes faster than CPU around N=4096.}
+\label{fig:speedup}
+\end{figure}
+
+\section{Analysis and Optimizations}
+
+The main optimization I used was shared memory tiling. Without it, each thread would read from global memory 3 times (left, center, right neighbors). With shared memory, the block loads data once cooperatively, then each thread reads from the fast on-chip memory.
+
+I tried block sizes of 128 and 256. 256 worked slightly better, probably because it gives better occupancy on the T4.
+
+One thing I noticed is that memory transfer time isn't that significant for this problem. Looking at ``cuda\_with\_transfer'' times, they're only about 5-8\% higher than kernel-only times. This is because we only transfer data twice (init and final copy), but run 1000 kernel iterations.
+
+\section{Challenges}
+
+Getting the boundary loading right was the hardest part. I had a bug where the rightmost thread in a block wasn't loading the right boundary when it was also the last thread in the entire grid. This only showed up for certain values of N that weren't multiples of block size. Took me a while to figure it out.
+
+\section{Conclusion}
+
+The CUDA implementation achieves good speedup (up to 24x) for large problems. Shared memory helps reduce global memory traffic. For small problems, the CPU is still faster due to GPU overhead which is to be expected.
+
+\begin{thebibliography}{00}
+\bibitem{b1} NVIDIA, ``CUDA C++ Programming Guide,'' \href{https://docs.nvidia.com/cuda/cuda-programming-guide/}{https://docs.nvidia.com/cuda/cuda-programming-guide/}
+\bibitem{b2} M. Ortiz Diez, ``Solving the Heat Equation,'' Medium, 2022. \href{https://medium.com/@matiasortizdiez/beginners-introduction-to-natural-simulation-in-python-i-solving-the-heat-equation-bf0ae5d4c37f}{https://medium.com/@matiasortizdiez}
+\bibitem{b3} D. Whipp and L. Aalto, ``Finite difference heat conduction,'' Intro to Geodynamic Modelling, 2020. \href{https://introgm.github.io/2020/day-2/fdheat.html}{https://introgm.github.io}
+\bibitem{b4} R. Leal, ``Solving the heat equation in 1D,'' 2021. \href{https://ricardoleal20.github.io/Blog/posts/heat_1d/heat_1d/}{https://ricardoleal20.github.io}
+\end{thebibliography}
+
+\end{document}
