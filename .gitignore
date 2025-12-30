@@ -3,3 +3,6 @@ heat1d_cuda
 *.exe
 *.o
 .vscode/
+*.aux
+*.log
+*.out
